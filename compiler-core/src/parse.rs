@@ -1605,56 +1605,118 @@ where
     //   pattern, pattern if -> expr
     //   pattern, pattern | pattern, pattern if -> expr
     fn parse_case_clause(&mut self) -> Result<Option<UntypedClause>, ParseError> {
-        let patterns = self.parse_patterns(PatternPosition::CaseClause)?;
-        match &patterns.first() {
-            Some(lead) => {
-                let mut alternative_patterns = vec![];
-                while let Some((vbar_start, vbar_end)) = self.maybe_one(&Token::Vbar) {
-                    let patterns = self.parse_patterns(PatternPosition::CaseClause)?;
-                    if patterns.is_empty() {
-                        return parse_error(
-                            ParseErrorType::ExpectedPattern,
-                            SrcSpan {
-                                start: vbar_start,
-                                end: vbar_end,
-                            },
-                        );
-                    }
-                    alternative_patterns.push(patterns);
-                }
-                let guard = self.parse_case_clause_guard()?;
-                let (arr_s, arr_e) = self
-                    .expect_one(&Token::RArrow)
-                    .map_err(|e| self.add_multi_line_clause_hint(e))?;
-                let then = self.parse_expression()?;
-                match then {
-                    Some(then) => Ok(Some(Clause {
-                        location: SrcSpan {
-                            start: lead.location().start,
-                            end: then.location().end,
-                        },
-                        pattern: patterns,
-                        alternative_patterns,
-                        guard,
-                        then,
-                    })),
-                    _ => match self.tok0 {
-                        Some((start, Token::DiscardName { .. }, end)) => {
-                            parse_error(ParseErrorType::IncorrectName, SrcSpan { start, end })
-                        }
-                        _ => parse_error(
-                            ParseErrorType::ExpectedExpr,
-                            SrcSpan {
-                                start: arr_s,
-                                end: arr_e,
-                            },
-                        ),
-                    },
-                }
+        let loc_start: u32 = {
+            let curr_tok = self.tok0.as_ref();
+            if curr_tok.is_some() {
+                curr_tok.expect("starting location").0
+            } else {
+                // TODO: what to do if there is no tok0 aka eof?
+                0
             }
-            _ => Ok(None),
+        };
+
+        let patterns = self.parse_patterns(PatternPosition::CaseClause)?;
+
+        // Missing lead cases:
+        // 1) -> expr
+        // 1) , A2 -> expr
+        // 2) | B -> expr
+        // 1) , A2 | B1, B2 -> expr
+
+        let lead = &patterns.first();
+        let has_leading = lead.is_some();
+
+        let (patterns, lead_start_loc) = match lead {
+            // Trigger "recompute" of patterns.
+            //
+            //              parse_expression_unit
+            //                  (Token::Case)
+            //                        |
+            //                        v
+            //               parse_case_clause
+            //                        |
+            //                        v
+            // +--------------------------------------------------+
+            // | parse_patterns--->[ series_of ]--->parse_pattern |
+            // +----------------------+---------------------------+
+            //                        |
+            //                        v
+            //      series exit due to parse_pattern missmatch
+            //                  *immediantely*
+            //                        |
+            //                        v
+            //                   patterns=[]
+            //                     lead=None
+            None if matches!(self.tok0.as_ref(), Some(&(_, Token::Comma, _))) => {
+                self.advance(); // advance `,`
+                // Options we can do from here:
+                // - reparse after the fact (walking past error) (currently)
+                // - Place in invalid/discard pattern (nothing else parsed)
+                // No real added computation, in current.
+                (self.parse_patterns(PatternPosition::CaseClause)?, loc_start)
+            }
+            Some(l) => {
+                let loc_start = l.location().start;
+                (patterns, loc_start)
+            }
+            None => (vec![], loc_start),
+        };
+
+        let mut alternative_patterns = vec![];
+        while let Some((vbar_start, vbar_end)) = self.maybe_one(&Token::Vbar) {
+            let patterns = self.parse_patterns(PatternPosition::CaseClause)?;
+            if patterns.is_empty() {
+                return parse_error(
+                    ParseErrorType::ExpectedPattern,
+                    SrcSpan {
+                        start: vbar_start,
+                        end: vbar_end,
+                    },
+                );
+            }
+            alternative_patterns.push(patterns);
+        }
+
+        let guard = self.parse_case_clause_guard()?;
+
+        // Check out 'Missing lead cases' above, all cases have an RArrow (->).
+        // RArrow is the market for case clause error recovery, it must be.
+        // If there isn't an RArrow and no loading, then no valid case clause, can't recover.
+        if !has_leading && self.tok0.as_ref().unwrap().1 != Token::RArrow {
+            return Ok(None);
+        }
+
+        let (arr_s, arr_e) = self
+            .expect_one(&Token::RArrow)
+            .map_err(|e| self.add_multi_line_clause_hint(e))?;
+
+        let then = self.parse_expression()?;
+        match then {
+            Some(then) => Ok(Some(Clause {
+                location: SrcSpan {
+                    start: lead_start_loc,
+                    end: then.location().end,
+                },
+                pattern: patterns,
+                alternative_patterns,
+                guard,
+                then,
+            })),
+            _ => match self.tok0 {
+                Some((start, Token::DiscardName { .. }, end)) => {
+                    parse_error(ParseErrorType::IncorrectName, SrcSpan { start, end })
+                }
+                _ => parse_error(
+                    ParseErrorType::ExpectedExpr,
+                    SrcSpan {
+                        start: arr_s,
+                        end: arr_e,
+                    },
+                ),
+            },
         }
     }
+
     fn parse_patterns(
         &mut self,
         position: PatternPosition,

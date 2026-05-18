@@ -73,6 +73,20 @@ pub fn expect_error(src: &str) -> String {
 }
 
 #[test]
+fn cases_testing_workin_progress() {
+    println!(
+        "{:?}",
+        crate::parse::parse_statement_sequence(
+            "
+    case todo {
+, _, _ -> todo
+}
+    "
+        )
+    )
+}
+
+#[test]
 fn int_tests() {
     // bad binary digit
     assert_error!(
